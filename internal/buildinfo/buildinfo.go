@@ -17,4 +17,7 @@ package buildinfo
 // delete is retried, not undone; a chmod refreshes the mode only.
 // 0.9.0: [[service]] blocks (supervised services published with tailscale
 // serve) and exposure checks in doctor.
-const Version = "0.9.0"
+// 0.9.1: a file written while it transferred (a note mid-typing) is recorded
+// as synced at the version that landed, not dropped and re-reconciled as a
+// conflict that backed up the pass's own copy every 5 seconds.
+const Version = "0.9.1"
