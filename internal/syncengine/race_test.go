@@ -506,3 +506,80 @@ func TestSkippedPassStaysPending(t *testing.T) {
 		t.Errorf("unlocked pass: pending=%v err=%v, want a clean pass", pending, err)
 	}
 }
+
+// Typing into a file while it syncs. tar reads the live file, so an edit
+// made after the scan lands on the remote, and an edit made after the push
+// leaves the local copy ahead. Neither may turn the next pass into a
+// conflict that backs up this pass's own copy as a loser.
+func TestLocalEditDuringPushIsNotAConflict(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		beforePush     bool // edit between scan and transfer (else after it)
+		wantNextPushes int
+	}{
+		{"edit before transfer", true, 0},
+		{"edit after transfer", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			localRoot, remoteRoot := t.TempDir(), t.TempDir()
+			lp := filepath.Join(localRoot, "note.md")
+			old := time.Now().Add(-time.Hour).Truncate(time.Second)
+			for _, p := range []string{lp, filepath.Join(remoteRoot, "note.md")} {
+				if err := os.WriteFile(p, []byte("v1"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(p, old, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := &RemoteConn{Kind: transportLocal, Root: remoteRoot}
+			pre, _, _ := ScanDir(localRoot, nil, false)
+			remotePre, _, _ := ScanDir(remoteRoot, nil, false)
+			oldBase := buildBase(pre, remotePre)
+
+			type_ := func(text string, at time.Time) {
+				if err := os.WriteFile(lp, []byte(text), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(lp, at, at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			type_("v1 and more", old.Add(time.Minute))
+			localPre, _, _ := ScanDir(localRoot, nil, false)
+			actions := Plan(oldBase, localPre, remotePre, false)
+			if len(actions) != 1 || actions[0].Op != OpPush || actions[0].Conflict {
+				t.Fatalf("setup: plan = %+v, want one plain push", actions)
+			}
+			touchedL, touchedR := touchedPaths(actions)
+			if tc.beforePush {
+				type_("v1 and more, and more still", old.Add(2*time.Minute))
+			}
+			if err := r.Push(localRoot, []string{"note.md"}); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.beforePush {
+				type_("v1 and more, and more still", old.Add(2*time.Minute))
+			}
+			localPost, _, _ := ScanDir(localRoot, nil, false)
+			remotePost, ok := remoteAfterPass(r, remotePre, actions, touchedR, false)
+			if !ok {
+				t.Fatal("fell back to full scan")
+			}
+			base := buildBase(dropUnstable(localPre, localPost, touchedL), remotePost)
+			recordLandedTransfers(base, actions, localPre, localPost, remotePre, remotePost)
+			holdBackUnconfirmed(base, oldBase, actions, localPre, localPost, remotePre, remotePost)
+
+			remoteNow, _, _ := ScanDir(remoteRoot, nil, false)
+			next := Plan(base, localPost, remoteNow, false)
+			for _, a := range next {
+				if a.Conflict {
+					t.Fatalf("next pass = %+v, want no conflict", next)
+				}
+			}
+			if len(next) != tc.wantNextPushes {
+				t.Fatalf("next pass = %+v, want %d plain push(es)", next, tc.wantNextPushes)
+			}
+		})
+	}
+}

@@ -487,6 +487,11 @@ func syncPass(s manifest.Sync, dryRun, quiet bool) (map[string]Entry, map[string
 	// in sync would hide the edit forever (the size guard in buildBase only
 	// catches edits that change the size).
 	newBase := buildBase(dropUnstable(localEntries, newLocal, touchedL), newRemote)
+	// A file being written while it transfers (a note mid-typing) lands as a
+	// different version than the scan recorded, so buildBase drops it on the
+	// size guard and the next pass backs up this pass's own copy as a
+	// conflict loser. Record what actually landed instead.
+	recordLandedTransfers(newBase, actions, localEntries, newLocal, remoteEntries, newRemote)
 	// A transferred file that no longer looks like what the transfer put
 	// there was edited between placement and the re-read (or never landed).
 	// Don't record it as synced.
@@ -1178,6 +1183,60 @@ func installed(src, dst Entry) bool {
 	}
 	d := src.Mtime - dst.Mtime
 	return src.Size == dst.Size && d >= 0 && d < int64(time.Second)
+}
+
+// recordLandedTransfers adds a base entry for each pushed or pulled file that
+// buildBase left out, when the destination holds exactly a version the source
+// had during the pass: the one the pass planned with, or the one there now.
+// tar reads the live file, so a source edited between scan and transfer sends
+// newer content than the scan saw. The entry pairs the destination as
+// observed with that source version, so the next pass sees at most the source
+// as changed and makes a plain transfer instead of a conflict. A destination
+// matching neither is left to holdBackUnconfirmed as a real conflict.
+func recordLandedTransfers(newBase map[string]BaseEntry, actions []Action, localPre, localPost, remotePre, remotePost map[string]Entry) {
+	for _, a := range actions {
+		if _, ok := newBase[a.Path]; ok {
+			continue
+		}
+		var srcPre, srcPost, dst Entry
+		var ok1, ok2, ok3 bool
+		switch a.Op {
+		case OpPush:
+			srcPre, ok1 = localPre[a.Path]
+			srcPost, ok2 = localPost[a.Path]
+			dst, ok3 = remotePost[a.Path]
+		case OpPull:
+			srcPre, ok1 = remotePre[a.Path]
+			srcPost, ok2 = remotePost[a.Path]
+			dst, ok3 = localPost[a.Path]
+		default:
+			continue
+		}
+		if !ok3 || dst.IsDir {
+			continue
+		}
+		var sent Entry
+		switch {
+		case ok2 && !srcPost.IsDir && installed(srcPost, dst):
+			sent = srcPost
+		case ok1 && !srcPre.IsDir && installed(srcPre, dst):
+			sent = srcPre
+		default:
+			continue
+		}
+		l, r := sent, dst
+		if a.Op == OpPull {
+			l, r = dst, sent
+		}
+		hash := sent.Hash
+		if hash == "" {
+			hash = dst.Hash
+		}
+		newBase[a.Path] = BaseEntry{
+			Hash: hash, LSize: l.Size, LMtime: l.Mtime, RSize: r.Size, RMtime: r.Mtime,
+			LMode: l.Mode & 0o777, RMode: r.Mode & 0o777,
+		}
+	}
 }
 
 // unconfirmedTransfers returns the pushed and pulled files whose destination,
