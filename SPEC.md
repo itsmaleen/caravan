@@ -188,6 +188,38 @@ t.TempDir(): seed A, sync, mutate B, sync, assert trees identical (walk+compare)
 The `local:` transport is also useful for users syncing to a mounted volume — 
 document it in --help.
 
+## caravan wip (v0.10)
+
+Package `internal/wip`, dispatched as `caravan wip <snapshot|list|fetch|daemon>`.
+Optional `[wip]` manifest table: `remote` (user@host:dir or absolute path),
+`roots`, `interval` (default 10m, min 1m), `max_file_mb` (default 20),
+`exclude`.
+
+- **snapshot**: discover repos/worktrees under roots (depth ≤ 3, skip hidden
+  dirs and node_modules, stop at the first `.git` dir or file). Per repo:
+  temp `GIT_INDEX_FILE` (copy of the real index, falling back to
+  `read-tree HEAD` / `--empty`), `add -A` with exclude pathspecs for the
+  safety list, `[wip].exclude` and files over the size cap; any staged entry
+  that is excluded or too big is reset to its HEAD state; `write-tree`;
+  `commit-tree --no-gpg-sign [-p HEAD]` with message
+  `caravan wip <machine> <path> <branch> <RFC3339>`. Skip if the fingerprint
+  (remote URL, wip ref, tree, HEAD, branch tips) matches state. Otherwise
+  create the bare repo if missing and push
+  `+<snapshot>:refs/heads/wip/<machine>/<dir>/<branch>` and
+  `+refs/heads/*:refs/heads/local/<machine>/*` to the bare URL with
+  `--no-verify --no-follow-tags --recurse-submodules=no`. Then merge the
+  pushed repos' entries into the remote `index.json` (temp file + mv). One
+  repo failing never stops the rest; exit 1 only if every repo failed.
+- **list**: print `index.json` (table, or `--json`).
+- **fetch**: match by bare name, path (`~/` form) or path base name, optional
+  `--machine`; newest entry wins. Clone-or-fetch into DEST (default
+  `~/caravan-wip-checkouts/<name>-<branch>`), `checkout -B <wip ref>`.
+  Refuses a dirty DEST or one with local commits unless `--force`.
+- **daemon**: launchd plist with `StartInterval`, or systemd user
+  `caravan-wip.service` (oneshot) + `caravan-wip.timer`.
+- **doctor**: section `wip` — last good snapshot age (warn > 3× interval),
+  daemon installed.
+
 ## Non-goals (do not build)
 
 FUSE/VFS, conflict-resolution UI, ignore-file parsing (.gitignore), file locking,

@@ -13,6 +13,7 @@ import (
 	"caravan/internal/service"
 	"caravan/internal/setup"
 	"caravan/internal/syncengine"
+	"caravan/internal/wip"
 )
 
 const usage = `caravan — one manifest, identical dev workspaces everywhere
@@ -29,6 +30,8 @@ Usage:
                                                         run sync continuously via launchd (macOS)
   caravan service <apply|status|logs|rm> [NAME] [--dry-run] [--prune] [--allow-public] [-f MANIFEST]
                                                         supervise services + publish them at their declared visibility
+  caravan wip <snapshot|list|fetch|daemon> [...]       push WIP (uncommitted work, local branches) of every
+                                                        repo under [wip].roots to private bare repos; fetch it elsewhere
   caravan setup [--agent NAME] [--headless] [--print-prompt] [-f MANIFEST]
                                                         agent-powered interactive setup wizard
   caravan scan --json DIR [--exclude a,b]               (internal) emit dir state as JSON
@@ -58,6 +61,8 @@ func main() {
 		code = syncengine.CmdDaemon(args)
 	case "service":
 		code = service.CmdService(args)
+	case "wip":
+		code = wip.CmdWip(args)
 	case "doctor":
 		code = doctor.CmdDoctor(args)
 	case "setup":
