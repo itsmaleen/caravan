@@ -681,3 +681,101 @@ func TestValidateRejectsMixedPublicAndTailnetServices(t *testing.T) {
 		}
 	}
 }
+
+func TestWipRoundTripAndDefaults(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "caravan.toml")
+	body := `version = 1
+[wip]
+remote = "m@mini.example.ts.net:~/caravan-wip"
+roots = ["~/code", "~/kahlo-wt-share"]
+interval = "15m"
+max_file_mb = 5
+exclude = ["*.bin", "secrets/*"]
+`
+	if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m, err := manifest.Load(p)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if m.Wip == nil {
+		t.Fatal("Wip block not decoded")
+	}
+	if got := m.Wip.IntervalDuration().String(); got != "15m0s" {
+		t.Errorf("interval = %s", got)
+	}
+	if got := m.Wip.MaxFileBytes(); got != 5*1024*1024 {
+		t.Errorf("max bytes = %d", got)
+	}
+	if len(m.Wip.Roots) != 2 || len(m.Wip.Exclude) != 2 {
+		t.Errorf("roots/exclude not decoded: %+v", m.Wip)
+	}
+
+	// Round trip through Save keeps the block; a manifest without one stays without.
+	out := filepath.Join(dir, "out.toml")
+	if err := manifest.Save(out, m); err != nil {
+		t.Fatal(err)
+	}
+	m2, err := manifest.Load(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m2.Wip == nil || m2.Wip.Remote != m.Wip.Remote {
+		t.Errorf("wip lost in round trip: %+v", m2.Wip)
+	}
+	plain := filepath.Join(dir, "plain.toml")
+	if err := manifest.Save(plain, &manifest.Manifest{Version: 1}); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(plain)
+	if strings.Contains(string(data), "wip") {
+		t.Errorf("empty manifest should not serialize a [wip] table:\n%s", data)
+	}
+
+	def := manifest.Wip{Remote: "/x", Roots: []string{"/y"}}
+	if def.IntervalDuration().String() != "10m0s" || def.MaxFileBytes() != 20*1024*1024 {
+		t.Errorf("defaults wrong: %s %d", def.IntervalDuration(), def.MaxFileBytes())
+	}
+}
+
+func TestWipValidate(t *testing.T) {
+	ok := manifest.Wip{Remote: "m@host:~/wip", Roots: []string{"~/code"}}
+	cases := []struct {
+		name    string
+		mut     func(w *manifest.Wip)
+		wantErr string
+	}{
+		{"valid ssh", func(w *manifest.Wip) {}, ""},
+		{"valid local path", func(w *manifest.Wip) { w.Remote = "/srv/wip" }, ""},
+		{"valid local: prefix", func(w *manifest.Wip) { w.Remote = "local:/srv/wip" }, ""},
+		{"missing remote", func(w *manifest.Wip) { w.Remote = "" }, "needs remote"},
+		{"relative remote", func(w *manifest.Wip) { w.Remote = "wip-dir" }, "want user@host:dir"},
+		{"empty host", func(w *manifest.Wip) { w.Remote = ":dir" }, "want user@host:dir"},
+		{"no roots", func(w *manifest.Wip) { w.Roots = nil }, "roots"},
+		{"empty root", func(w *manifest.Wip) { w.Roots = []string{""} }, "empty path"},
+		{"bad interval", func(w *manifest.Wip) { w.Interval = "soon" }, "interval"},
+		{"tiny interval", func(w *manifest.Wip) { w.Interval = "5s" }, "at least 1m"},
+		{"negative size", func(w *manifest.Wip) { w.MaxFileMB = -1 }, "max_file_mb"},
+		{"bad glob", func(w *manifest.Wip) { w.Exclude = []string{"[x"} }, "malformed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := ok
+			w.Roots = append([]string{}, ok.Roots...)
+			tc.mut(&w)
+			m := &manifest.Manifest{Version: 1, Wip: &w}
+			err := m.Validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"caravan/internal/manifest"
 	"caravan/internal/secrets"
 	"caravan/internal/syncengine"
+	"caravan/internal/wip"
 )
 
 // ── tunables / overrides (for tests) ─────────────────────────────────────────
@@ -95,6 +96,7 @@ func CmdDoctor(args []string) int {
 		results = append(results, checkRepos(m)...)
 		results = append(results, checkSync(m)...)
 		results = append(results, checkSecrets(m)...)
+		results = append(results, checkWip(m, time.Now())...)
 	}
 
 	// ── exposure checks (run even without a manifest) ─────────────────────────
@@ -560,6 +562,44 @@ func checkDaemonUnit(label, name string) result {
 		return result{label, "daemon unit", statusNA, "cannot check: " + err.Error()}
 	}
 	return result{label, "daemon unit", statusOK, "installed (" + path + ")"}
+}
+
+// ── wip checks ────────────────────────────────────────────────────────────────
+
+// checkWip reports the age of the last good `caravan wip snapshot` (warning
+// past 3× the interval, since the whole point is that another machine can
+// rely on it being recent) and whether the periodic job is installed.
+func checkWip(m *manifest.Manifest, now time.Time) []result {
+	if m.Wip == nil {
+		return nil
+	}
+	const sec = "wip"
+	interval := m.Wip.IntervalDuration()
+	var out []result
+
+	st, err := wip.LoadState()
+	switch {
+	case err != nil:
+		out = append(out, result{sec, "last snapshot", statusFail, "cannot read state: " + err.Error()})
+	case st.LastSuccess == 0:
+		out = append(out, result{sec, "last snapshot", statusWarn, "never — run `caravan wip snapshot`"})
+	default:
+		age := now.Sub(time.Unix(0, st.LastSuccess)).Round(time.Second)
+		if age > 3*interval {
+			out = append(out, result{sec, "last snapshot", statusWarn,
+				fmt.Sprintf("%s ago — older than 3× interval (%s)", age, interval)})
+		} else {
+			out = append(out, result{sec, "last snapshot", statusOK, fmt.Sprintf("%s ago", age)})
+		}
+	}
+
+	unit := filepath.Join(daemonUnitDir(), wip.UnitFileName(runtime.GOOS))
+	if _, err := os.Stat(unit); err == nil {
+		out = append(out, result{sec, "daemon", statusOK, "installed (" + unit + ")"})
+	} else {
+		out = append(out, result{sec, "daemon", statusWarn, "not installed — run `caravan wip daemon install`"})
+	}
+	return out
 }
 
 // ── secrets checks ────────────────────────────────────────────────────────────

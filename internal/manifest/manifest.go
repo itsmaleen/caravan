@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 )
@@ -21,6 +22,7 @@ type Manifest struct {
 	Toolchain Toolchain `toml:"toolchain"`
 	Sync      []Sync    `toml:"sync"`
 	Services  []Service `toml:"service"`
+	Wip       *Wip      `toml:"wip,omitempty"`
 
 	// Dir is the directory the manifest was loaded from (not serialized);
 	// relative paths like Secrets.File resolve against it.
@@ -60,6 +62,96 @@ type Sync struct {
 	Exclude       []string `toml:"exclude,omitempty"`
 	Checksum      bool     `toml:"checksum,omitempty"`
 	DeltaMinBytes int64    `toml:"delta_min_bytes,omitempty"`
+}
+
+// Wip configures `caravan wip`: periodic snapshots of every git repo and
+// worktree under Roots (uncommitted work, local branches, unpushed commits)
+// pushed to private bare repos under Remote, so another machine can pick the
+// work up while this one sleeps.
+type Wip struct {
+	// Remote is "user@host:dir" (ssh) or an absolute local path. "local:/dir"
+	// is accepted too, matching [[sync]] remotes.
+	Remote string `toml:"remote"`
+	// Roots are directories searched (depth <= 3) for git repos and worktrees.
+	Roots []string `toml:"roots"`
+	// Interval between daemon runs; Go duration, default 10m.
+	Interval string `toml:"interval,omitempty"`
+	// MaxFileMB drops new or modified files larger than this from a snapshot.
+	// 0 means the default, 20.
+	MaxFileMB int `toml:"max_file_mb,omitempty"`
+	// Exclude holds extra globs never to snapshot, on top of the built-in
+	// safety list. A glob without "/" matches a base name at any depth.
+	Exclude []string `toml:"exclude,omitempty"`
+}
+
+// DefaultWipInterval is used when [wip].interval is empty.
+const DefaultWipInterval = 10 * time.Minute
+
+// DefaultWipMaxFileMB is used when [wip].max_file_mb is 0.
+const DefaultWipMaxFileMB = 20
+
+// IntervalDuration returns the parsed interval, or the default.
+func (w Wip) IntervalDuration() time.Duration {
+	if w.Interval == "" {
+		return DefaultWipInterval
+	}
+	d, err := time.ParseDuration(w.Interval)
+	if err != nil || d <= 0 {
+		return DefaultWipInterval
+	}
+	return d
+}
+
+// MaxFileBytes returns the per-file size cap in bytes.
+func (w Wip) MaxFileBytes() int64 {
+	mb := w.MaxFileMB
+	if mb == 0 {
+		mb = DefaultWipMaxFileMB
+	}
+	return int64(mb) * 1024 * 1024
+}
+
+// Validate checks a [wip] block.
+func (w Wip) Validate() error {
+	if strings.TrimSpace(w.Remote) == "" {
+		return fmt.Errorf("[wip] needs remote (user@host:dir or an absolute path)")
+	}
+	r := strings.TrimPrefix(w.Remote, "local:")
+	if !filepath.IsAbs(r) {
+		i := strings.Index(w.Remote, ":")
+		if i <= 0 || i == len(w.Remote)-1 {
+			return fmt.Errorf("[wip] remote %q: want user@host:dir or an absolute local path", w.Remote)
+		}
+	}
+	if len(w.Roots) == 0 {
+		return fmt.Errorf("[wip] needs at least one entry in roots")
+	}
+	for _, root := range w.Roots {
+		if strings.TrimSpace(root) == "" {
+			return fmt.Errorf("[wip] roots must not contain an empty path")
+		}
+	}
+	if w.Interval != "" {
+		d, err := time.ParseDuration(w.Interval)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("[wip] interval %q: want a duration such as 10m or 1h", w.Interval)
+		}
+		if d < time.Minute {
+			return fmt.Errorf("[wip] interval %q: must be at least 1m", w.Interval)
+		}
+	}
+	if w.MaxFileMB < 0 {
+		return fmt.Errorf("[wip] max_file_mb must not be negative (got %d)", w.MaxFileMB)
+	}
+	for _, g := range w.Exclude {
+		if g == "" {
+			return fmt.Errorf("[wip] exclude must not contain an empty glob")
+		}
+		if _, err := path.Match(g, ""); err != nil {
+			return fmt.Errorf("[wip] exclude glob %q is malformed: %w", g, err)
+		}
+	}
+	return nil
 }
 
 // Service is a long-running process caravan supervises on this machine, plus
@@ -365,6 +457,11 @@ func (m *Manifest) Validate() error {
 			if _, _, _, err := ParseHealth(s.Health); err != nil {
 				return fmt.Errorf("service %q: %w", s.Name, err)
 			}
+		}
+	}
+	if m.Wip != nil {
+		if err := m.Wip.Validate(); err != nil {
+			return err
 		}
 	}
 	// Both visibilities publish on :443, and Tailscale turns Funnel on per

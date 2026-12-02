@@ -15,6 +15,7 @@ caravan daemon ...    # install | uninstall | status — sync as a launchd servi
 caravan secrets ...   # init | set | show | add-machine
 caravan doctor        # diagnose environment, repos, sync pairs, secrets, exposure
 caravan service ...   # apply | status | logs | rm — supervise services + publish them
+caravan wip ...       # snapshot | list | fetch | daemon — share uncommitted git work
 ```
 
 ## Install
@@ -110,6 +111,58 @@ reads your ssh agent and your `~/.config/caravan`, and needs no root. A user
 manager normally only exists while you are logged in, so `daemon install`
 checks lingering and tells you to run `sudo loginctl enable-linger $USER` if it
 is off — without it the daemon looks installed and then stops at logout.
+
+## WIP snapshots (`caravan wip`)
+
+Folder sync leaves `.git` out, so local branches, unpushed commits and
+uncommitted work never leave the machine they were made on. `caravan wip`
+pushes them to a directory of private bare repos on an always-on host, so
+another machine (or an agent on it) can pick the work up while this one
+sleeps.
+
+```toml
+[wip]
+remote      = "me@mini.tailnet.ts.net:~/caravan-wip"  # or an absolute local path
+roots       = ["~/code", "~/kahlo-wt-share"]  # searched 3 levels deep for repos + worktrees
+interval    = "10m"                            # daemon period
+max_file_mb = 20                               # new/modified files over this are left out
+exclude     = ["*.mp4"]                        # extra globs never to snapshot
+```
+
+```
+caravan wip snapshot [--dry-run]     # snapshot + push every repo under roots
+caravan wip list [--json]            # what every machine has pushed (remote index.json)
+caravan wip fetch ~/kahlo-wt-share [--machine mbp] [--dest DIR]
+                                     # check the newest snapshot out (prints the path)
+caravan wip daemon install|uninstall|status
+```
+
+- **Nothing local changes.** A snapshot is built in a throwaway index
+  (`GIT_INDEX_FILE`, seeded from the real index or `HEAD`), `git add -A`
+  (so `.gitignore` holds), `write-tree`, `commit-tree -p HEAD`. HEAD, the
+  index, the working tree and the stash are untouched.
+- **Never snapshotted**, ignored or not: `.env`, `.env.*`, `*.pem`, `*.key`,
+  `*.p12`, `id_rsa*`, `id_ed25519*`, `.netrc`, `credentials*.json`,
+  `*.sqlite*`, `.caravan/`, plus `[wip].exclude`. A path already committed in
+  HEAD keeps its HEAD content (it is already in the pushed history).
+- **One bare repo per upstream**, `<owner>__<name>.git` from the origin URL,
+  so every clone and worktree of a repo shares it. Refs pushed (force, to
+  that URL only — never to origin or any named remote):
+  `wip/<machine>/<worktree-dir>/<branch>` = the snapshot, and every local
+  branch as `local/<machine>/<branch>`. `<machine>` is the short hostname,
+  lowercased (`$CARAVAN_WIP_MACHINE` overrides).
+- **Cheap when idle.** Unchanged repos (same tree, HEAD and branch tips) push
+  nothing; state lives in `~/.config/caravan/wip-state/`.
+- **`index.json`** in the remote dir lists, per machine and path: bare repo,
+  branch, HEAD, snapshot, dirty file count, commits ahead of upstream, time.
+  It is merged, not overwritten, so machines keep each other's entries.
+- The daemon is periodic: launchd `StartInterval` (`dev.caravan.wip`) on
+  macOS, a `caravan-wip.timer` user timer on Linux. `caravan doctor` warns
+  when the last good snapshot is older than 3× the interval.
+
+Limits: two machines writing `index.json` in the same second can lose one
+update (the next changed snapshot rewrites it); branches deleted locally stay
+on the remote as `local/<machine>/…`.
 
 ## Sync model
 
