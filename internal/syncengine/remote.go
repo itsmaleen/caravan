@@ -147,6 +147,9 @@ func sshBaseArgs(controlPath string) []string {
 }
 
 // sshCommand builds an ssh exec.Cmd running remoteCmd against this entry's host.
+// scanTimeout bounds one point-in-time remote scan (a var so tests can shrink it).
+var scanTimeout = 10 * time.Minute
+
 func (r *RemoteConn) sshCommand(remoteCmd string) *exec.Cmd {
 	args := append(sshBaseArgs(r.controlPath()), r.Host, remoteCmd)
 	return exec.Command("ssh", args...)
@@ -209,7 +212,19 @@ func (r *RemoteConn) scanLocal(excludes []string, hashFiles bool) (map[string]En
 func (r *RemoteConn) scanSSH(excludes []string, hashFiles bool, allowBootstrap bool) (map[string]Entry, error) {
 	cmd := r.buildScanCmdStr(excludes, hashFiles, "", "")
 
-	out, err := r.sshCommand(cmd).Output()
+	// Hard-cap the point-in-time scan the same way waitScanSSH is capped.
+	// Keepalive lives on the ControlMaster, so a passenger ssh stuck on a
+	// wedged mux never trips it: the desktop spoke hung here for 13h45m
+	// (2026-11-21) and again for hours (2026-12-03), freezing the whole watch
+	// loop. A full scan of a large tree takes seconds, so 10 minutes only
+	// fires on a real hang; then reap the master so the retry dials fresh.
+	ctx, cancel := context.WithTimeout(context.Background(), scanTimeout)
+	defer cancel()
+	out, err := r.sshCommandContext(ctx, cmd).Output()
+	if ctx.Err() == context.DeadlineExceeded {
+		r.closeMaster()
+		return nil, fmt.Errorf("remote scan on %s: timed out after %s", r.Host, scanTimeout)
+	}
 	if err != nil {
 		if allowBootstrap && looksLikeMissingBinary(err, out) {
 			fmt.Fprintf(os.Stderr, "caravan: remote binary not found on %s; bootstrapping…\n", r.Host)
